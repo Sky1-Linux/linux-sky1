@@ -1,0 +1,45 @@
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Subject: [PATCH] drm: cix: linlon-dp: don't dereference an unset crtc in plane atomic_check
+
+linlondp_plane_atomic_check() logs a plane placed on a disabled CRTC
+through kcrtc->base.dev, but kcrtc is only set further down:
+
+  linlondp_plane.c:166: warning: variable 'kcrtc' is uninitialized when
+  used here [-Wuninitialized]
+
+The config.sky1-* configs have CONFIG_INIT_STACK_ALL_ZERO=y and no
+CONFIG_DRM_USE_DYNAMIC_DEBUG, so drm_dbg_atomic() reads kcrtc->base.dev
+through a NULL kcrtc whether or not atomic debugging is on: a kernel
+NULL pointer dereference. Any DRM master can get there with an atomic
+commit that puts a plane with a framebuffer on a CRTC that is not
+enabled; the DRM core doesn't reject that before the driver's check.
+
+The 6.18 LTS series (patches/) and CIX's driver use DRM_DEBUG_ATOMIC()
+here, which takes no device; the latest, next and rc series switched
+to drm_dbg_atomic(). Use the plane's device, and pass an error from
+drm_atomic_get_crtc_state() on (-EDEADLK has to reach the caller for
+the lock back-off) instead of turning it into -EINVAL.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c b/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c
+index 077dc5d76..e3c2da512 100644
+--- a/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c
++++ b/drivers/gpu/drm/cix/linlon-dp/linlondp_plane.c
+@@ -162,8 +162,10 @@ static int linlondp_plane_atomic_check(struct drm_plane *plane,
+ 		return 0;
+ 
+ 	crtc_st = drm_atomic_get_crtc_state(state, new_plane_state->crtc);
+-	if (IS_ERR(crtc_st) || !crtc_st->enable) {
+-		drm_dbg_atomic(kcrtc->base.dev, "Cannot update plane on a disabled CRTC.\n");
++	if (IS_ERR(crtc_st))
++		return PTR_ERR(crtc_st);
++	if (!crtc_st->enable) {
++		drm_dbg_atomic(plane->dev, "Cannot update plane on a disabled CRTC.\n");
+ 		return -EINVAL;
+ 	}
+ 
+-- 
