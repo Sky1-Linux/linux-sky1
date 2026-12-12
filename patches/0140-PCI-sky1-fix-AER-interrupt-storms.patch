@@ -42,6 +42,13 @@ level interrupt never drops.
   (nothing behind the root port, or an AER interrupt before the host
   bridge is registered) instead of dereferencing NULL.
 - Log the local/AER IRQ numbers at probe.
+- After a system resume, let each AER line have one interrupt with no
+  error status in the first second, at debug level and not counted:
+  the links come back up in the noirq resume while the lines are off,
+  sky1_pcie_enable_irq() clears what they latched, and the interrupt
+  core replays the edge it kept. Without this the guard warned
+  "spurious AER irq ... no error status" once per controller on every
+  resume.
 
 Tested on an Orange Pi 6 (ACPI boot) on 7.3.5: the condition was hit
 at boot ("aer_nf: LTSSM transition indication latched ... cleared"
@@ -49,6 +56,13 @@ four times), and the storm never started. The guard and the
 latched-error clear alone, on 6.18.64, took the board from silent
 resets under build load to 1 hour of build + stress load with none.
 ---
+v3:
+- Don't warn about (or count) the one interrupt per AER line that the
+  interrupt core replays right after a system resume. Tested on my
+  Orange Pi 6 with my 7.3.8 kernel (the same AER guard): 200 of 200 rtcwake
+  deep suspends with no warning, where every resume had logged one
+  per controller before.
+
 v2:
 - Write the Root Error Command back to the AER capability and restore
   its previous value (the restore went to the PCIe capability).
@@ -61,12 +75,12 @@ v2:
 - Drop the debug register dump (and the <linux/irq.h> include it
   needed).
 
- drivers/pci/controller/cadence/pci-sky1.c | 319 +++++++++++++++++++++++++++---
- drivers/pci/controller/cadence/pci-sky1.h |  13 ++
- 2 files changed, 300 insertions(+), 32 deletions(-)
+ drivers/pci/controller/cadence/pci-sky1.c | 362 +++++++++++++++++++++++++++---
+ drivers/pci/controller/cadence/pci-sky1.h |  15 ++
+ 2 files changed, 345 insertions(+), 32 deletions(-)
 
 diff --git a/drivers/pci/controller/cadence/pci-sky1.c b/drivers/pci/controller/cadence/pci-sky1.c
-index b4d956c..705962a 100644
+index b4d956c..75eefbb 100644
 --- a/drivers/pci/controller/cadence/pci-sky1.c
 +++ b/drivers/pci/controller/cadence/pci-sky1.c
 @@ -394,7 +394,8 @@ static struct pci_dev *sky1_pcie_get_ep_pci_dev(struct sky1_pcie *pcie)
@@ -203,7 +217,7 @@ index b4d956c..705962a 100644
  
  	if (dev_sts & (PCI_EXP_DEVSTA_FED << 16))
  		aer_stats->ep_total_fatal_errs++;
-@@ -714,12 +716,161 @@ static void sky1_pcie_handle_ep_aer_irq(struct sky1_pcie *pcie)
+@@ -714,12 +716,162 @@ static void sky1_pcie_handle_ep_aer_irq(struct sky1_pcie *pcie)
  			       uncorr_val);
  }
  
@@ -278,6 +292,7 @@ index b4d956c..705962a 100644
 + */
 +#define SKY1_AER_REARM_DELAY_MS		2000
 +#define SKY1_AER_REARM_MAX		5
++#define SKY1_AER_RESUME_GRACE_MS	1000
 +/*
 + * Bursts that are this far apart are not one storm: start counting the
 + * re-enables again, or a line that sees a burst now and then (a link
@@ -366,7 +381,7 @@ index b4d956c..705962a 100644
  	unsigned long flags;
  	irqreturn_t ret;
  #define _AER_ERR_STATUS_MASK                             \
-@@ -731,17 +882,90 @@ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
+@@ -731,17 +883,108 @@ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
  	aer_offset =
  		sky1_pcie_find_ext_capability(reg_base, PCI_EXT_CAP_ID_ERR);
  	if (!aer_offset) {
@@ -405,6 +420,24 @@ index b4d956c..705962a 100644
 +		if (!g) {
 +			spin_unlock_irqrestore(&pcie->aer_lock, flags);
 +			return local ? IRQ_HANDLED : IRQ_NONE;
++		}
++
++		/*
++		 * The first one on each line right after a system resume, with
++		 * nothing latched: the link came back up during the noirq resume
++		 * while the line was off, sky1_pcie_enable_irq() then cleared what
++		 * it latched, and the interrupt core replays the edge it kept.
++		 * Expected, so neither warn nor count it.
++		 */
++		if (!local && g->resume_replay) {
++			g->resume_replay = false;
++			if (time_before(jiffies, g->resume_until)) {
++				spin_unlock_irqrestore(&pcie->aer_lock, flags);
++				dev_dbg(pcie->dev,
++					"AER irq %d (%s): no error status right after resume, ignored\n",
++					irq, sky1_pcie_aer_irq_name(pcie, irq));
++				return IRQ_HANDLED;
++			}
 +		}
 +
 +		/*
@@ -462,7 +495,7 @@ index b4d956c..705962a 100644
  	if (!(sta & _AER_ERR_STATUS_MASK))
  		/* local AER error flow */
  		sky1_pcie_handle_rp_aer_irq(pcie);
-@@ -751,11 +975,32 @@ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
+@@ -751,11 +994,32 @@ static irqreturn_t sky1_pcie_aer_irq_handler(int irq, void *arg)
  
  	ret = IRQ_HANDLED;
  
@@ -496,7 +529,7 @@ index b4d956c..705962a 100644
  static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
  {
  	int ret = -1;
-@@ -771,16 +1016,18 @@ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
+@@ -771,16 +1035,18 @@ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
  		return ret;
  	}
  
@@ -516,8 +549,33 @@ index b4d956c..705962a 100644
  	if (ret) {
  		dev_err(pcie->dev,
  			"failed to request PCIe AER IRQ\n");
-@@ -792,14 +1039,16 @@ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
+@@ -790,16 +1056,41 @@ static int sky1_pcie_request_irq(struct sky1_pcie *pcie)
+ 	return 0;
+ }
  
++/*
++ * Called at the end of the noirq resume: allow each AER line one interrupt
++ * with no error status in the next SKY1_AER_RESUME_GRACE_MS without a warning
++ * (see sky1_pcie_aer_irq_handler()).
++ */
++static void __maybe_unused sky1_pcie_aer_resumed(struct sky1_pcie *pcie)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&pcie->aer_lock, flags);
++	for (i = 0; i < ARRAY_SIZE(pcie->aer_guard); i++) {
++		struct sky1_aer_guard *g = &pcie->aer_guard[i];
++
++		if (!g->requested)
++			continue;
++		g->resume_replay = true;
++		g->resume_until = jiffies +
++				  msecs_to_jiffies(SKY1_AER_RESUME_GRACE_MS);
++	}
++	spin_unlock_irqrestore(&pcie->aer_lock, flags);
++}
++
  static void sky1_pcie_disable_irq(struct sky1_pcie *pcie)
  {
 +	/* AER lines first, then their pending re-enables (see sky1_pcie_aer_stop()). */
@@ -536,7 +594,7 @@ index b4d956c..705962a 100644
  	/* local (some error status) */
  	sky1_pcie_enable_local_irq(pcie, en);
  	sky1_pcie_enable_indicatbit_int(pcie, en);
-@@ -1610,6 +1859,10 @@ static int sky1_pcie_parse_aer_irq(struct sky1_pcie *pcie)
+@@ -1610,6 +1901,10 @@ static int sky1_pcie_parse_aer_irq(struct sky1_pcie *pcie)
  		pcie->aer_nf_irq = platform_get_irq_byname(pdev, "aer_nf");
  	}
  
@@ -547,7 +605,7 @@ index b4d956c..705962a 100644
  	return 0;
  }
  
-@@ -2626,6 +2879,7 @@ static int sky1_pcie_probe(struct platform_device *pdev)
+@@ -2626,6 +2921,7 @@ static int sky1_pcie_probe(struct platform_device *pdev)
  	ret = sky1_pcie_parse_property(pdev, pcie);
  	if (ret < 0)
  		return ret;
@@ -555,7 +613,7 @@ index b4d956c..705962a 100644
  
  	sky1_pcie_debugfs_init(pcie);
  
-@@ -2729,6 +2983,7 @@ static void sky1_pcie_remove(struct platform_device *pdev)
+@@ -2729,6 +3025,7 @@ static void sky1_pcie_remove(struct platform_device *pdev)
  	struct sky1_pcie *pcie = platform_get_drvdata(pdev);
  	struct device *dev = &pdev->dev;
  
@@ -563,11 +621,19 @@ index b4d956c..705962a 100644
  	sky1_pcie_enable_irq(pcie, false);
  	pci_ecam_free(pcie->cfg);
  	pm_runtime_put(dev);
+@@ -2894,6 +3191,7 @@ static int sky1_pcie_resume_noirq(struct device *dev)
+ 		dev_err(dev, "sky1_pcie_host_restore err, err=%d\n", ret);
+ 
+ 	sky1_pcie_enable_irq(pcie, true);
++	sky1_pcie_aer_resumed(pcie);
+ 	dev_info(dev, "%s end\n", __func__);
+ 	return ret;
+ }
 diff --git a/drivers/pci/controller/cadence/pci-sky1.h b/drivers/pci/controller/cadence/pci-sky1.h
-index 409be5b..ee5dae1 100644
+index 409be5b..ce6dc50 100644
 --- a/drivers/pci/controller/cadence/pci-sky1.h
 +++ b/drivers/pci/controller/cadence/pci-sky1.h
-@@ -152,6 +152,19 @@ struct sky1_pcie {
+@@ -152,6 +152,21 @@ struct sky1_pcie {
  	struct mutex pme_mutex;
  	struct sky1_aer_stats aer_stats;
  	bool aer_uncor_dump;
@@ -582,11 +648,13 @@ index 409be5b..ee5dae1 100644
 +		bool off;		/* switched off by the guard */
 +		bool rearm_pending;	/* rearm_work will switch it back on */
 +		bool requested;		/* the interrupt was requested */
++		bool resume_replay;	/* resume_until applies (see sky1_pcie_aer_resumed()) */
++		unsigned long resume_until;	/* jiffies: end of the after-resume window */
 +		struct delayed_work rearm_work;
 +	} aer_guard[3];
  
  	struct phy *pcie_phy;
  	struct workqueue_struct *wk;
 -- 
-2.51.2.windows.1
+2.43.0
 
