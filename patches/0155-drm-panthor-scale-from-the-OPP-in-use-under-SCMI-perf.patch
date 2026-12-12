@@ -1,0 +1,44 @@
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Subject: [PATCH] drm/panthor: scale from the OPP in use, not the core clock rate, under SCMI perf
+
+On Sky1 the GPU frequency is set through the SCMI perf domain, so the
+firmware changes the GPU clock, but get_dev_status() still reports the
+core clock rate as the current frequency: 900 MHz on my board (Orange Pi
+6) at all times, which is not one of the OPPs (72, 216, 350, 600, 800
+and 1000 MHz). simple_ondemand scales from that value, so it worked from
+900 MHz instead of the OPP in use: at 40-45% busy "keep the current
+frequency" meant moving to 1000 MHz, and below that it scaled down from
+the wrong start.
+
+Under SCMI perf, report ptdev->current_frequency, the OPP last set.
+(6.18 has no get_cur_freq() callback, so the "Couldn't update frequency
+transition information" warning newer kernels show does not occur here;
+this is the governor part of the same change for the latest, rc and next
+series.)
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/gpu/drm/panthor/panthor_devfreq.c |    9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panthor/panthor_devfreq.c b/drivers/gpu/drm/panthor/panthor_devfreq.c
+index 0e7bba3..efa4ba9 100644
+--- a/drivers/gpu/drm/panthor/panthor_devfreq.c
++++ b/drivers/gpu/drm/panthor/panthor_devfreq.c
+@@ -239,7 +239,14 @@ static int panthor_devfreq_get_dev_status(struct device *dev,
+ 	struct panthor_devfreq *pdevfreq = ptdev->devfreq;
+ 	unsigned long irqflags;
+ 
+-	status->current_frequency = clk_get_rate(ptdev->clks.core);
++	/*
++	 * Under SCMI perf the firmware changes the GPU clock and the core
++	 * clock rate is not one of the OPPs: scale from the OPP last set.
++	 */
++	if (pdevfreq->opp_dev)
++		status->current_frequency = ptdev->current_frequency;
++	else
++		status->current_frequency = clk_get_rate(ptdev->clks.core);
+ 
+ 	spin_lock_irqsave(&pdevfreq->lock, irqflags);
+ 
+-- 
