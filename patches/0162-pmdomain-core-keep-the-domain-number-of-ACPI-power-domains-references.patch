@@ -1,0 +1,96 @@
+From: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+Subject: [PATCH] pmdomain: core: keep the domain number of ACPI power-domains references
+
+Under ACPI a device names its performance domain as a reference to the
+provider followed by a number. On the CIX Sky1 the GPU, the NPU and the
+video codec ask for domains 0, 8 and 9 of the SCMI performance node:
+
+  Package () { "power-domains", Package () { \_SB.SCMI.DVFS, 8 } }
+
+__genpd_dev_pm_attach_acpi() lets fwnode_property_get_reference_args()
+take the number of arguments from "#power-domain-cells" of the provider.
+The firmware does not have that property on the node (seen in the tables
+of the 20261118 firmware), so the count is 0, the domain number is
+dropped, and the code falls back to domain 0. The NPU and the codec are
+then attached to the GPU's domain, with no message: they list the GPU's
+frequencies, and any performance request they make goes to the GPU's
+domain. The GPU itself is not affected, panthor looks its domain up by
+name.
+
+Providers registered with genpd_add_fwnode_provider_onecell() always take
+one number, so ask for one argument instead of reading the count. This
+also works for firmware that does have the property, and a reference with
+no number after it still means domain 0. The device tree path is not
+changed.
+
+CIX fixed the same fault in cix-linux-main commit f0e084e ("acpi: supply
+the cell count old CIX firmware omits on SCMI nodes") with a firmware
+quirk in the ACPI core. Asking for the argument here needs no quirk.
+
+The fault was first reported in cix-linux-main issue 67, which also suggested
+reading one argument. Seen on an Orange Pi 6 with 7.3.11 under ACPI: the
+GPU, the NPU and the codec are all in the gpu_core domain and list the same
+frequencies.
+
+Tested on that board with 7.3.11 and 6.18.71 under ACPI: the NPU is now in
+its own domain and lists 400 to 1200 MHz, the codec in its own with 150 to
+1200 MHz, and the GPU stays in gpu_core. This holds after 10 suspends on
+each kernel. Setting the NPU to 400 and 1200 MHz now changes its inference
+time, 2.30 and 1.48 ms on 7.3.11, and 2.48 and 1.75 ms on 6.18.71. Video
+decoding still works.
+
+Signed-off-by: jbuck2005 <59450931+jbuck2005@users.noreply.github.com>
+---
+ drivers/pmdomain/core.c | 25 +++++++++++++++++++------
+ 1 file changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 1522b2c7e..a7f767922 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -3379,6 +3379,23 @@ static int __genpd_dev_pm_attach(struct device *dev, struct device *base_dev,
+ 	return ret;
+ }
+ 
++/*
++ * Look up entry @index of an ACPI "power-domains" property:
++ * Package () { PROVIDER, domain, PROVIDER, domain, ... }
++ *
++ * The number of arguments is fixed here, not read from "#power-domain-cells"
++ * of the provider: fwnode providers are always onecell, and the CIX Sky1
++ * firmware leaves that property out of its SCMI performance node. The domain
++ * number would then be dropped, and every consumer would get domain 0.
++ */
++static int genpd_acpi_parse_domain(struct device *dev, unsigned int index,
++				   struct fwnode_reference_args *args)
++{
++	return fwnode_property_get_reference_args(dev_fwnode(dev),
++						  "power-domains", NULL, 1,
++						  index, args);
++}
++
+ /**
+  * __genpd_dev_pm_attach_acpi - ACPI variant of __genpd_dev_pm_attach
+  *
+@@ -3397,9 +3414,7 @@ static int __genpd_dev_pm_attach_acpi(struct device *dev,
+ 	struct generic_pm_domain *pd;
+ 	int ret;
+ 
+-	ret = fwnode_property_get_reference_args(dev_fwnode(base_dev),
+-			"power-domains", "#power-domain-cells",
+-			0, index, &pd_args);
++	ret = genpd_acpi_parse_domain(base_dev, index, &pd_args);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -3524,9 +3539,7 @@ struct device *genpd_dev_pm_attach_by_id(struct device *dev,
+ 		struct fwnode_reference_args args;
+ 
+ 		num_domains = 0;
+-		while (!fwnode_property_get_reference_args(dev_fwnode(dev),
+-				"power-domains", "#power-domain-cells",
+-				0, num_domains, &args)) {
++		while (!genpd_acpi_parse_domain(dev, num_domains, &args)) {
+ 			fwnode_handle_put(args.fwnode);
+ 			num_domains++;
+ 		}
